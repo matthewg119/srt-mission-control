@@ -4196,6 +4196,9 @@ async function enrichAttemptsFor(runId: string): Promise<EnrichResult[]> {
   });
 }
 
+/** How long an undetermined MX answer is re-asked before the domain is treated as unable to take mail. */
+const MX_GIVE_UP_MS = 30 * 60 * 1000;
+
 /** Returns true when nothing is pending any more and the batch has moved to `filtered`. */
 async function sweepMx(batch: BatchRow, deadline: number): Promise<boolean> {
   const domains = await pendingDomains(batch.id);
@@ -4204,7 +4207,21 @@ async function sweepMx(batch: BatchRow, deadline: number): Promise<boolean> {
     const { verdicts, undetermined } = await resolveMxBatch(domains, { deadline });
     await applyMx(batch.id, verdicts);
     if (undetermined > 0) {
-      console.warn("[scraper]", batch.id, undetermined, "domains undetermined, will re-ask next tick");
+      // ‼️ A NULL VERDICT USED TO BE RE-ASKED FOREVER, AND FIVE DOMAINS HELD 6,072 CLEAN ROWS FOR AN
+      // HOUR (2026-12-28). All five were lame delegations: their own name servers refuse every
+      // query, so neither the system resolver nor DoH can ever answer, and "ask again next tick"
+      // never ends. A blip clears in minutes; past MX_GIVE_UP_MS nobody can deliver mail to that
+      // domain either, which is exactly what `no_mx` means for a send list. The clock is the
+      // batch's `updated_at`, stamped when it entered `mx` and not touched again until it leaves.
+      const parkedMs = Date.now() - Date.parse(batch.updated_at);
+      if (parkedMs > MX_GIVE_UP_MS) {
+        const stuck = new Map<string, boolean | null>();
+        for (const [domain, v] of verdicts) if (v === null) stuck.set(domain, false);
+        await applyMx(batch.id, stuck);
+        console.warn("[scraper]", batch.id, stuck.size, "domains undetermined past the give-up window, junked as no_mx");
+      } else {
+        console.warn("[scraper]", batch.id, undetermined, "domains undetermined, will re-ask next tick");
+      }
     }
   }
 
